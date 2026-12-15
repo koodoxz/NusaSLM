@@ -1,0 +1,14 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+.coverage
+dist/
+build/
+checkpoints/
+artifacts/
+data/
+docs/LINKEDIN_POST.md
+*.bin
+*.pt
+*.gguf

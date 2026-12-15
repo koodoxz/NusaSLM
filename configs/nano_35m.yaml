@@ -1,0 +1,13 @@
+# NusaSLM-Nano (~33.6M tied / ~42.0M untied) — Fits comfortably in RTX 3060 6GB VRAM
+model_name: "nusaslm-nano-35m"
+vocab_size: 16384
+context_length: 512
+d_model: 512
+n_layers: 8
+n_heads: 8
+n_kv_heads: 4
+d_ff: 1536
+norm_eps: 1.0e-5
+rope_theta: 10000.0
+tie_embeddings: true
+dropout: 0.0
