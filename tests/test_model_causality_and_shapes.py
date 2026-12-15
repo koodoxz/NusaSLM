@@ -54,7 +54,7 @@ def test_causal_mask_invariance():
 
 
 def test_nano_and_small_param_counts_match_trd():
-    root = Path(r"D:\Pato\NusaSLM\configs")
+    root = Path(__file__).resolve().parent.parent / "configs"
     nano_raw = yaml.safe_load((root / "nano_35m.yaml").read_text(encoding="utf-8"))
     small_raw = yaml.safe_load((root / "small_88m.yaml").read_text(encoding="utf-8"))
 
