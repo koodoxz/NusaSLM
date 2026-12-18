@@ -2,10 +2,63 @@
 
 from __future__ import annotations
 
-from typing import Sequence, Tuple
+import hashlib
+import random
+from collections import defaultdict
+from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 import torch
 
 from nusaslm.tokenizer.bpe import NusaTokenizer
+
+DEFAULT_SUJET_CAPS: Dict[str, int] = {
+    "qa": 25000,
+    "qa_conversation": 16000,
+    "sentiment_analysis": 8000,
+    "qa_with_context": 5000,
+    "topic_classification": 6000,
+    "yes_no_question": 5000,
+    "ner_sentiment_analysis": 962,
+}
+
+
+def sample_balanced_sujet_conversations(
+    rows: Iterable[Mapping[str, object]],
+    held_out_hashes: Set[str],
+    task_caps: Optional[Mapping[str, int]] = None,
+    seed: int = 42,
+) -> List[List[Tuple[str, str]]]:
+    """Sample balanced single/multi-turn conversations across task_type without held-out leakage."""
+    caps = dict(DEFAULT_SUJET_CAPS if task_caps is None else task_caps)
+    by_task: Dict[str, List[List[Tuple[str, str]]]] = defaultdict(list)
+    conv_groups: Dict[str, List[Tuple[str, str]]] = defaultdict(list)
+
+    for row in rows:
+        user_p = str(row.get("user_prompt") or row.get("inputs") or "").strip()
+        ans = str(row.get("answer") or "").strip()
+        if not user_p or not ans:
+            continue
+        norm_h = hashlib.sha256(" ".join(user_p.lower().split()).encode("utf-8")).hexdigest()
+        if norm_h in held_out_hashes:
+            continue
+        task = str(row.get("task_type") or "qa")
+        if task == "qa_with_context" and len(user_p) < 120:
+            continue
+        cid = row.get("conversation_id")
+        if cid is not None and str(cid).strip():
+            conv_groups[str(cid)].append((user_p, ans))
+        else:
+            by_task[task].append([(user_p, ans)])
+
+    if conv_groups:
+        by_task["qa_conversation"].extend(conv_groups.values())
+
+    rng = random.Random(seed)
+    sampled: List[List[Tuple[str, str]]] = []
+    for task, items in by_task.items():
+        rng.shuffle(items)
+        cap = caps.get(task, 5000)
+        sampled.extend(items[:cap])
+    return sampled
 
 
 def build_chat_sft_example(

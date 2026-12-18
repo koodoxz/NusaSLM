@@ -19,7 +19,14 @@ from torch.utils.data import DataLoader, TensorDataset
 from nusaslm.export import export_to_gguf
 from nusaslm.model import ModelConfig, NusaTransformer
 from nusaslm.tokenizer import NusaTokenizer
-from nusaslm.train import TrainConfig, build_chat_sft_example, get_lr, load_checkpoint, save_checkpoint
+from nusaslm.train import (
+    TrainConfig,
+    build_chat_sft_example,
+    get_lr,
+    load_checkpoint,
+    sample_balanced_sujet_conversations,
+    save_checkpoint,
+)
 
 DEFAULT_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_PHRASEBANK = Path(r"D:\Pato\Dataset\phrasebank\FinancialPhraseBank-v1.0\Sentences_50Agree.txt")
@@ -85,9 +92,11 @@ def main() -> None:
     for row in ds_tw:
         txt = (row.get("text") or "").strip()
         if txt and _norm_hash(txt) not in held_out:
-            sft_conversations.append([
-                (f"Classify financial sentiment (bearish, bullish, neutral): {txt}", LABEL_MAP[int(row["label"])])
-            ])
+            pair = (
+                f"Classify financial sentiment (bearish, bullish, neutral): {txt}",
+                LABEL_MAP[int(row["label"])],
+            )
+            sft_conversations.extend([[pair], [pair]])  # 2x weight to keep bearish/bullish/neutral sharp
 
     pb_path = Path(args.phrasebank_path)
     if pb_path.exists():
@@ -106,24 +115,8 @@ def main() -> None:
 
     if args.include_sujet:
         ds_sujet = load_dataset("sujet-ai/Sujet-Finance-Instruct-177k", split="train")
-        conv_groups: dict[str, list[Tuple[str, str]]] = defaultdict(list)
-        added_sujet = 0
-        for row in ds_sujet:
-            if added_sujet >= args.max_sujet_rows:
-                break
-            user_p = (row.get("user_prompt") or row.get("inputs") or "").strip()
-            ans = (row.get("answer") or "").strip()
-            if not user_p or not ans or _norm_hash(user_p) in held_out:
-                continue
-            cid = row.get("conversation_id")
-            if cid is not None and str(cid).strip():
-                conv_groups[str(cid)].append((user_p, ans))
-            else:
-                sft_conversations.append([(user_p, ans)])
-            added_sujet += 1
-        for turns in conv_groups.values():
-            if turns:
-                sft_conversations.append(turns)
+        sujet_convs = sample_balanced_sujet_conversations(ds_sujet, held_out_hashes=held_out, seed=42)
+        sft_conversations.extend(sujet_convs[: args.max_sujet_rows])
 
     if args.night_school_jsonl:
         ns_path = Path(args.night_school_jsonl)

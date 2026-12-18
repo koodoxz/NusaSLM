@@ -164,3 +164,35 @@ def test_night_school_edge_branches_and_nusatilik_gate(tmp_path: Path, monkeypat
     )
     ok_bin = verify_gguf_with_nusatilik(tmp_path / "dummy.gguf", nusatilik_bin="nusatilik")
     assert ok_bin["checked"] is True and ok_bin["passed"] is True and ok_bin["returncode"] == 0
+
+
+def test_sample_balanced_sujet_conversations_caps_and_filters():
+    import hashlib
+    from nusaslm.train.sft import sample_balanced_sujet_conversations
+
+    held_out_text = "leakage sentence"
+    held_out_hash = hashlib.sha256(held_out_text.encode("utf-8")).hexdigest()
+
+    rows = [
+        {"user_prompt": held_out_text, "answer": "neutral", "task_type": "sentiment_analysis", "conversation_id": None},
+        {"user_prompt": "Short context?", "answer": "yes", "task_type": "qa_with_context", "conversation_id": None},
+        {"user_prompt": "A" * 130, "answer": "long answer", "task_type": "qa_with_context", "conversation_id": None},
+        {"user_prompt": "", "answer": "empty", "task_type": "qa", "conversation_id": None},
+        {"user_prompt": "What is CPI?", "answer": "Consumer Price Index.", "task_type": "qa", "conversation_id": None},
+        {"user_prompt": "What is GDP?", "answer": "Gross Domestic Product.", "task_type": "qa", "conversation_id": None},
+        {"user_prompt": "Turn 1?", "answer": "Ans 1.", "task_type": "qa_conversation", "conversation_id": "c1"},
+        {"user_prompt": "Turn 2?", "answer": "Ans 2.", "task_type": "qa_conversation", "conversation_id": "c1"},
+        {"user_prompt": "Sent 1", "answer": "positive", "task_type": "sentiment_analysis", "conversation_id": None},
+        {"user_prompt": "Sent 2", "answer": "negative", "task_type": "sentiment_analysis", "conversation_id": None},
+    ]
+
+    convs = sample_balanced_sujet_conversations(
+        rows,
+        held_out_hashes={held_out_hash},
+        task_caps={"qa": 1, "sentiment_analysis": 1, "qa_with_context": 1, "qa_conversation": 2},
+        seed=42,
+    )
+    # 1 qa (capped), 1 sentiment (capped), 1 long qa_with_context (short filtered), 1 multi-turn conversation (2 turns)
+    assert len(convs) == 4
+    multi = [c for c in convs if len(c) == 2]
+    assert len(multi) == 1 and multi[0] == [("Turn 1?", "Ans 1."), ("Turn 2?", "Ans 2.")]
