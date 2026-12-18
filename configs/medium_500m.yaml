@@ -1,0 +1,13 @@
+# NusaSLM-Medium (~499M tied) — Stage 2 from-scratch 0.5B model for Colab Pro A100 40GB
+model_name: "nusaslm-medium-500m"
+vocab_size: 16384
+context_length: 1024
+d_model: 1280
+n_layers: 27
+n_heads: 20
+n_kv_heads: 4
+d_ff: 3584
+norm_eps: 1.0e-5
+rope_theta: 10000.0
+tie_embeddings: true
+dropout: 0.0
