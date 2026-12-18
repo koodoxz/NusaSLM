@@ -1,5 +1,6 @@
 """Training utilities for NusaSLM."""
 
+from .sft import build_chat_sft_example, build_sft_example
 from .trainer import (
     TrainConfig,
     get_lr,
@@ -11,6 +12,8 @@ from .trainer import (
 
 __all__ = [
     "TrainConfig",
+    "build_chat_sft_example",
+    "build_sft_example",
     "get_lr",
     "train_step",
     "run_overfit_sanity",

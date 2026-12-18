@@ -80,3 +80,87 @@ def test_night_school_store_router_and_exam_graduation(tmp_path: Path):
     # Now router routes sentiment directly to local student
     res2 = router.handle("sentiment", "Gold surges again")
     assert res2["owner"] == "local"
+
+
+def test_chat_sft_error_truncation_and_exact_fit():
+    import pytest
+    from nusaslm.train.sft import build_chat_sft_example
+
+    corpus = ["<|user|> Hello world alpha beta <|assistant|> Reply gamma delta <|eos|>"] * 10
+    tok = NusaTokenizer.train_from_iterator(corpus, vocab_size=300, min_frequency=1)
+
+    with pytest.raises(ValueError, match="at least one"):
+        build_chat_sft_example(tok, turns=[], context_length=32)
+
+    # Truncation branch (len(full_ids) > context_length + 1)
+    x_trunc, y_trunc = build_chat_sft_example(
+        tok,
+        turns=[("Hello world alpha beta " * 10, "Reply gamma delta " * 10)],
+        context_length=16,
+    )
+    assert x_trunc.shape == (16,) and y_trunc.shape == (16,)
+
+    # Exact fit branch (len(full_ids) == context_length + 1)
+    prompt_ids = tok.encode("<|user|> Hello <|assistant|> ", add_bos=True, add_eos=False)
+    ans_ids = tok.encode("Reply", add_bos=False, add_eos=True)
+    exact_ctx = len(prompt_ids) + len(ans_ids) - 1
+    x_exact, y_exact = build_chat_sft_example(tok, turns=[("Hello", "Reply")], context_length=exact_ctx)
+    assert x_exact.shape == (exact_ctx,) and y_exact.shape == (exact_ctx,)
+
+
+def test_night_school_edge_branches_and_nusatilik_gate(tmp_path: Path, monkeypatch):
+    import pytest
+    import subprocess
+    from nusaslm.night_school import (
+        NightSchoolStore,
+        format_job_prompt,
+        is_valid_answer,
+        verify_gguf_with_nusatilik,
+    )
+
+    with pytest.raises(ValueError, match="Unknown job"):
+        format_job_prompt("unknown_job", "hi")
+
+    assert not is_valid_answer("unknown_job", "hi", {"x": 1})
+    assert not is_valid_answer("sentiment", "hi", None)
+    assert not is_valid_answer("sentiment", "hi", {"wrong": "bullish"})
+    assert is_valid_answer("priority", "CPI surprise", {"priority": "high"})
+    assert not is_valid_answer("priority", "CPI surprise", {"priority": "urgent"})
+    assert not is_valid_answer("extract", "XAUUSD 3690", {"asset": "", "value": "3690"})
+    assert is_valid_answer("brief", "CPI rose", {"brief": "CPI came in hotter than expected."})
+    assert not is_valid_answer("brief", "CPI rose", {"brief": "short"})
+
+    with pytest.raises(ValueError, match="held_out_every"):
+        NightSchoolStore(tmp_path / "bad.db", held_out_every=1)
+
+    store = NightSchoolStore(tmp_path / "edge.db", held_out_every=2)
+    with pytest.raises(ValueError, match="Unknown job"):
+        store.get_owner("unknown_job")
+    with pytest.raises(ValueError, match="owner must be"):
+        store.set_owner("priority", "cloud")
+    with pytest.raises(ValueError, match="Unknown job"):
+        store.evaluate_job_exam("unknown_job", lambda j, t: {})
+
+    # Insufficient exam rows
+    insuff = store.evaluate_job_exam("priority", lambda j, t: {"priority": "high"}, min_exam=2)
+    assert insuff["passed"] is False and insuff["reason"] == "insufficient_exam_rows"
+
+    # Log 4 rows -> 2 held_out rows; student gets 0/2 -> fails exam and stays teacher
+    for i in range(4):
+        store.log_interaction("priority", f"News {i}", "teacher", {"priority": "high"}, valid=True)
+    failed_exam = store.evaluate_job_exam("priority", lambda j, t: {"priority": "low"}, pass_mark=0.9, min_exam=2)
+    assert failed_exam["passed"] is False
+    assert failed_exam["accuracy"] == 0.0
+    assert store.get_owner("priority") == "teacher"
+
+    # verify_gguf_with_nusatilik: missing binary vs present binary
+    monkeypatch.setattr("nusaslm.night_school.shutil.which", lambda _: None)
+    no_bin = verify_gguf_with_nusatilik(tmp_path / "dummy.gguf")
+    assert no_bin["checked"] is False and no_bin["passed"] is True
+
+    monkeypatch.setattr(
+        "nusaslm.night_school.subprocess.run",
+        lambda *a, **kw: subprocess.CompletedProcess(args=a[0], returncode=0, stdout="[PASS] ok", stderr=""),
+    )
+    ok_bin = verify_gguf_with_nusatilik(tmp_path / "dummy.gguf", nusatilik_bin="nusatilik")
+    assert ok_bin["checked"] is True and ok_bin["passed"] is True and ok_bin["returncode"] == 0
