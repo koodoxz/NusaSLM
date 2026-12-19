@@ -8,9 +8,9 @@ import math
 import time
 from pathlib import Path
 
+import numpy as np
 import torch
 import yaml
-from torch.utils.data import DataLoader
 
 from nusaslm.data import MemmapTokenDataset
 from nusaslm.eval import compute_perplexity
@@ -33,13 +33,29 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--lr", type=float, default=6e-4)
     p.add_argument("--eval-every", type=int, default=50)
     p.add_argument("--resume", default=None)
+    p.add_argument("--compile", action="store_true", help="Enable torch.compile on Linux/CUDA A100")
+    p.add_argument("--seed", type=int, default=42)
     return p.parse_args()
+
+
+def _sample_batch(data: np.ndarray, batch_size: int, ctx: int, rng: np.random.Generator, device: str):
+    max_start = len(data) - ctx - 1
+    ix = rng.integers(0, max_start, size=batch_size)
+    chunks = np.stack([data[i : i + ctx + 1] for i in ix]).astype(np.int64)
+    x = torch.from_numpy(chunks[:, :-1])
+    y = torch.from_numpy(chunks[:, 1:])
+    if device == "cuda":
+        return x.pin_memory().to(device, non_blocking=True), y.pin_memory().to(device, non_blocking=True)
+    return x.to(device), y.to(device)
 
 
 def main() -> None:
     args = parse_args()
     device = "cuda" if torch.cuda.is_available() else "cpu"
     use_amp = device == "cuda"
+    if use_amp:
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.set_float32_matmul_precision("high")
     amp_dtype = torch.bfloat16 if (use_amp and torch.cuda.is_bf16_supported()) else torch.float16
 
     cfg = ModelConfig(**yaml.safe_load(Path(args.config).read_text(encoding="utf-8")))
@@ -48,7 +64,8 @@ def main() -> None:
 
     train_ds = MemmapTokenDataset(args.train_bin, cfg.context_length)
     val_ds = MemmapTokenDataset(args.val_bin, cfg.context_length)
-    train_loader = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True, drop_last=True)
+    train_data = train_ds.data
+    rng = np.random.default_rng(args.seed)
 
     # Fixed deterministic validation subset (32 batches)
     val_batches = []
@@ -63,18 +80,25 @@ def main() -> None:
         if xs:
             val_batches.append((torch.stack(xs), torch.stack(ys)))
 
-    model = NusaTransformer(cfg).to(device)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, betas=(0.9, 0.95), weight_decay=0.1)
+    raw_model = NusaTransformer(cfg).to(device)
+    try:
+        optimizer = torch.optim.AdamW(
+            raw_model.parameters(), lr=args.lr, betas=(0.9, 0.95), weight_decay=0.1, fused=use_amp
+        )
+    except TypeError:
+        optimizer = torch.optim.AdamW(raw_model.parameters(), lr=args.lr, betas=(0.9, 0.95), weight_decay=0.1)
     scaler = torch.amp.GradScaler("cuda", enabled=(use_amp and amp_dtype == torch.float16))
     tcfg = TrainConfig(max_steps=args.steps, warmup_steps=max(10, args.steps // 10), lr=args.lr, min_lr=args.lr * 0.1)
 
     start_step = 0
     best_val = float("inf")
     if args.resume and Path(args.resume).exists():
-        meta = load_checkpoint(args.resume, model, optimizer, map_location=device)
+        meta = load_checkpoint(args.resume, raw_model, optimizer, map_location=device)
         start_step = meta["step"]
         if meta["val_loss"] is not None:
             best_val = meta["val_loss"]
+
+    model = torch.compile(raw_model) if (args.compile and use_amp) else raw_model
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -83,8 +107,9 @@ def main() -> None:
     if use_amp:
         torch.cuda.reset_peak_memory_stats()
 
-    train_iter = iter(train_loader)
     t0 = time.time()
+    steps_done = 0
+    toks_per_step = args.batch_size * args.grad_accum * cfg.context_length
     for step in range(start_step, args.steps):
         lr = get_lr(step, tcfg)
         for pg in optimizer.param_groups:
@@ -95,12 +120,7 @@ def main() -> None:
         accum_loss = 0.0
 
         for _ in range(args.grad_accum):
-            try:
-                x, y = next(train_iter)
-            except StopIteration:
-                train_iter = iter(train_loader)
-                x, y = next(train_iter)
-            x, y = x.to(device), y.to(device)
+            x, y = _sample_batch(train_data, args.batch_size, cfg.context_length, rng, device)
             with torch.amp.autocast(device_type=device, dtype=amp_dtype, enabled=use_amp):
                 _, loss = model(x, targets=y)
             if loss is None or not torch.isfinite(loss):
@@ -114,16 +134,18 @@ def main() -> None:
 
         if scaler.is_enabled():
             scaler.unscale_(optimizer)
-            torch.nn.utils.clip_grad_norm_(model.parameters(), tcfg.grad_clip)
+            torch.nn.utils.clip_grad_norm_(raw_model.parameters(), tcfg.grad_clip)
             scaler.step(optimizer)
             scaler.update()
         else:
-            torch.nn.utils.clip_grad_norm_(model.parameters(), tcfg.grad_clip)
+            torch.nn.utils.clip_grad_norm_(raw_model.parameters(), tcfg.grad_clip)
             optimizer.step()
+        steps_done += 1
 
         if step % args.eval_every == 0 or step == args.steps - 1:
-            ev = compute_perplexity(model, val_batches, device=device)
+            ev = compute_perplexity(raw_model, val_batches, device=device)
             elapsed = time.time() - t0
+            tok_per_s = (steps_done * toks_per_step) / max(1e-6, elapsed)
             vram_mb = torch.cuda.max_memory_allocated() / 1024 / 1024 if use_amp else 0.0
             rec = {
                 "step": step,
@@ -131,6 +153,7 @@ def main() -> None:
                 "train_loss": round(accum_loss, 4),
                 "val_loss": round(ev["val_loss"], 4),
                 "perplexity": round(ev["perplexity"], 2),
+                "tok_per_s": round(tok_per_s, 1),
                 "elapsed_s": round(elapsed, 1),
                 "peak_vram_mb": round(vram_mb, 1),
             }
@@ -138,13 +161,13 @@ def main() -> None:
                 mf.write(json.dumps(rec) + "\n")
             print(json.dumps(rec), flush=True)
 
-            save_checkpoint(out_dir / "ckpt_latest.pt", model, optimizer, step + 1, ev["val_loss"])
+            save_checkpoint(out_dir / "ckpt_latest.pt", raw_model, optimizer, step + 1, ev["val_loss"])
             if ev["val_loss"] < best_val:
                 best_val = ev["val_loss"]
-                save_checkpoint(out_dir / "ckpt_best.pt", model, optimizer, step + 1, ev["val_loss"])
+                save_checkpoint(out_dir / "ckpt_best.pt", raw_model, optimizer, step + 1, ev["val_loss"])
 
     gguf_path = out_dir / f"{cfg.model_name}-f16.gguf"
-    export_to_gguf(model, tok, gguf_path, dtype="f16")
+    export_to_gguf(raw_model, tok, gguf_path, dtype="f16")
     print(f"EXPORTED_GGUF: {gguf_path} ({gguf_path.stat().st_size / 1024 / 1024:.2f} MB)")
 
 
