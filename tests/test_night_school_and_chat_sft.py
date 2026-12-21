@@ -196,3 +196,36 @@ def test_sample_balanced_sujet_conversations_caps_and_filters():
     assert len(convs) == 4
     multi = [c for c in convs if len(c) == 2]
     assert len(multi) == 1 and multi[0] == [("Turn 1?", "Ans 1."), ("Turn 2?", "Ans 2.")]
+
+
+def test_sujet_sampling_shuffles_across_tasks_and_qa_focused_caps():
+    from nusaslm.train import QA_FOCUSED_SUJET_CAPS
+    from nusaslm.train.sft import sample_balanced_sujet_conversations
+
+    # Verify QA-focused caps heavily prioritize generative QA over short classification labels
+    qa_total = (
+        QA_FOCUSED_SUJET_CAPS["qa"]
+        + QA_FOCUSED_SUJET_CAPS["qa_conversation"]
+        + QA_FOCUSED_SUJET_CAPS["qa_with_context"]
+    )
+    all_total = sum(QA_FOCUSED_SUJET_CAPS.values())
+    assert qa_total / all_total >= 0.80
+    assert QA_FOCUSED_SUJET_CAPS["sentiment_analysis"] <= 4000
+
+    # Verify final sampled list is shuffled across tasks (not grouped by insertion order)
+    rows = []
+    for i in range(40):
+        rows.append({"user_prompt": f"Sent {i}", "answer": "neutral", "task_type": "sentiment_analysis", "conversation_id": None})
+    for i in range(40):
+        rows.append({"user_prompt": f"QA question {i}?", "answer": f"Detailed answer {i}.", "task_type": "qa", "conversation_id": None})
+
+    convs = sample_balanced_sujet_conversations(
+        rows,
+        held_out_hashes=set(),
+        task_caps={"sentiment_analysis": 40, "qa": 40},
+        seed=7,
+    )
+    assert len(convs) == 80
+    first_half_prompts = [c[0][0] for c in convs[:40]]
+    assert any(p.startswith("Sent ") for p in first_half_prompts)
+    assert any(p.startswith("QA question ") for p in first_half_prompts)
