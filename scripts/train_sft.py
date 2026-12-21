@@ -20,6 +20,7 @@ from nusaslm.export import export_to_gguf
 from nusaslm.model import ModelConfig, NusaTransformer
 from nusaslm.tokenizer import NusaTokenizer
 from nusaslm.train import (
+    QA_FOCUSED_SUJET_CAPS,
     TrainConfig,
     build_chat_sft_example,
     get_lr,
@@ -63,6 +64,11 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--lr", type=float, default=1e-4)
     p.add_argument("--include-sujet", action="store_true")
     p.add_argument("--max-sujet-rows", type=int, default=60000)
+    p.add_argument("--qa-focused", action="store_true", help="Use QA-heavy Sujet caps to avoid single-word label collapse")
+    p.add_argument("--sentiment-repeat", type=int, default=1, help="Upsample factor for twitter-financial-news-sentiment")
+    p.add_argument("--save-every-epoch", action="store_true", help="Save checkpoint after each epoch")
+    p.add_argument("--compile", action="store_true", help="Enable torch.compile on CUDA for faster SFT")
+    p.add_argument("--log-every", type=int, default=200, help="Log progress every N optimizer steps")
     p.add_argument("--night-school-jsonl", default=None)
     return p.parse_args()
 
@@ -73,6 +79,9 @@ def main() -> None:
     device = "cuda" if torch.cuda.is_available() else "cpu"
     use_amp = device == "cuda"
     amp_dtype = torch.bfloat16 if (use_amp and torch.cuda.is_bf16_supported()) else torch.float16
+    if device == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
 
     cfg_path = Path(args.config) if Path(args.config).is_absolute() else (root / args.config)
     tok_path = Path(args.tokenizer) if Path(args.tokenizer).is_absolute() else (root / args.tokenizer)
@@ -82,13 +91,15 @@ def main() -> None:
 
     cfg = ModelConfig(**yaml.safe_load(cfg_path.read_text(encoding="utf-8")))
     tok = NusaTokenizer.load(tok_path)
-    model = NusaTransformer(cfg).to(device)
-    load_checkpoint(ckpt_path, model, map_location=device)
+    raw_model = NusaTransformer(cfg).to(device)
+    load_checkpoint(ckpt_path, raw_model, map_location=device)
+    model = torch.compile(raw_model) if (args.compile and device == "cuda") else raw_model
 
     held_out = _load_held_out_hashes(root / "data" / "eval")
     sft_conversations: List[Sequence[Tuple[str, str]]] = []
 
     ds_tw = load_dataset("zeroshot/twitter-financial-news-sentiment", split="train")
+    sent_repeat = max(1, args.sentiment_repeat)
     for row in ds_tw:
         txt = (row.get("text") or "").strip()
         if txt and _norm_hash(txt) not in held_out:
@@ -96,7 +107,7 @@ def main() -> None:
                 f"Classify financial sentiment (bearish, bullish, neutral): {txt}",
                 LABEL_MAP[int(row["label"])],
             )
-            sft_conversations.extend([[pair], [pair]])  # 2x weight to keep bearish/bullish/neutral sharp
+            sft_conversations.extend([[pair]] * sent_repeat)
 
     pb_path = Path(args.phrasebank_path)
     if pb_path.exists():
@@ -115,7 +126,13 @@ def main() -> None:
 
     if args.include_sujet:
         ds_sujet = load_dataset("sujet-ai/Sujet-Finance-Instruct-177k", split="train")
-        sujet_convs = sample_balanced_sujet_conversations(ds_sujet, held_out_hashes=held_out, seed=42)
+        sujet_caps = QA_FOCUSED_SUJET_CAPS if args.qa_focused else None
+        sujet_convs = sample_balanced_sujet_conversations(
+            ds_sujet,
+            held_out_hashes=held_out,
+            task_caps=sujet_caps,
+            seed=42,
+        )
         sft_conversations.extend(sujet_convs[: args.max_sujet_rows])
 
     if args.night_school_jsonl:
@@ -136,10 +153,17 @@ def main() -> None:
             ys.append(y)
 
     ds = TensorDataset(torch.stack(xs), torch.stack(ys))
-    loader = DataLoader(ds, batch_size=args.batch_size, shuffle=True, drop_last=True)
+    loader = DataLoader(ds, batch_size=args.batch_size, shuffle=True, drop_last=True, pin_memory=(device == "cuda"))
     total_steps = max(1, (len(loader) // max(1, args.grad_accum)) * args.epochs)
+    print(f"SFT_READY: examples={len(ds)} batches_per_epoch={len(loader)} total_steps={total_steps} qa_focused={args.qa_focused} sentiment_repeat={sent_repeat}", flush=True)
 
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, betas=(0.9, 0.95), weight_decay=0.01)
+    optimizer = torch.optim.AdamW(
+        raw_model.parameters(),
+        lr=args.lr,
+        betas=(0.9, 0.95),
+        weight_decay=0.01,
+        fused=(device == "cuda"),
+    )
     scaler = torch.amp.GradScaler("cuda", enabled=(use_amp and amp_dtype == torch.float16))
     tcfg = TrainConfig(max_steps=total_steps, warmup_steps=max(20, total_steps // 10), lr=args.lr, min_lr=args.lr * 0.1)
 
@@ -176,13 +200,19 @@ def main() -> None:
                     optimizer.step()
                 optimizer.zero_grad(set_to_none=True)
                 step += 1
+                if args.log_every > 0 and step % args.log_every == 0:
+                    print(f"SFT_STEP {step}/{total_steps} ep={ep+1} lr={lr:.2e} loss={float(loss.item()):.4f} elapsed={time.time()-t0:.1f}s", flush=True)
         print(f"SFT_EPOCH {ep+1}/{args.epochs} mean_loss={ep_loss/max(1, len(loader)):.4f} elapsed={time.time()-t0:.1f}s", flush=True)
+        if args.save_every_epoch:
+            ep_ckpt = out_dir / f"{cfg.model_name}-ckpt_sft_ep{ep+1}.pt"
+            save_checkpoint(ep_ckpt, raw_model, optimizer, step, ep_loss / max(1, len(loader)))
+            print(f"SFT_SAVED_EPOCH_CKPT: {ep_ckpt}", flush=True)
 
     sft_ckpt = out_dir / f"{cfg.model_name}-ckpt_sft.pt"
-    save_checkpoint(sft_ckpt, model, optimizer, step, ep_loss / max(1, len(loader)))
+    save_checkpoint(sft_ckpt, raw_model, optimizer, step, ep_loss / max(1, len(loader)))
     gguf_out = out_dir / f"{cfg.model_name}-sft-f16.gguf"
-    export_to_gguf(model, tok, gguf_out, dtype="f16")
-    print(f"SFT_EXPORTED_GGUF: {gguf_out} ({gguf_out.stat().st_size / 1024 / 1024:.2f} MB)")
+    export_to_gguf(raw_model, tok, gguf_out, dtype="f16")
+    print(f"SFT_EXPORTED_GGUF: {gguf_out} ({gguf_out.stat().st_size / 1024 / 1024:.2f} MB)", flush=True)
 
 
 if __name__ == "__main__":

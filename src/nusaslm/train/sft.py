@@ -20,6 +20,16 @@ DEFAULT_SUJET_CAPS: Dict[str, int] = {
     "ner_sentiment_analysis": 962,
 }
 
+QA_FOCUSED_SUJET_CAPS: Dict[str, int] = {
+    "qa": 30000,
+    "qa_conversation": 20000,
+    "qa_with_context": 12000,
+    "sentiment_analysis": 3000,
+    "topic_classification": 2000,
+    "yes_no_question": 2000,
+    "ner_sentiment_analysis": 500,
+}
+
 
 def sample_balanced_sujet_conversations(
     rows: Iterable[Mapping[str, object]],
@@ -58,6 +68,7 @@ def sample_balanced_sujet_conversations(
         rng.shuffle(items)
         cap = caps.get(task, 5000)
         sampled.extend(items[:cap])
+    rng.shuffle(sampled)
     return sampled
 
 

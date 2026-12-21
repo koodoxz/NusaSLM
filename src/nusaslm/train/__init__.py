@@ -1,6 +1,11 @@
 """Training utilities for NusaSLM."""
 
-from .sft import build_chat_sft_example, build_sft_example, sample_balanced_sujet_conversations
+from .sft import (
+    QA_FOCUSED_SUJET_CAPS,
+    build_chat_sft_example,
+    build_sft_example,
+    sample_balanced_sujet_conversations,
+)
 from .trainer import (
     TrainConfig,
     get_lr,
@@ -11,6 +16,7 @@ from .trainer import (
 )
 
 __all__ = [
+    "QA_FOCUSED_SUJET_CAPS",
     "TrainConfig",
     "build_chat_sft_example",
     "build_sft_example",
