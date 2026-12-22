@@ -64,6 +64,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--lr", type=float, default=1e-4)
     p.add_argument("--include-sujet", action="store_true")
     p.add_argument("--max-sujet-rows", type=int, default=60000)
+    p.add_argument("--include-alpaca", action="store_true", help="Include clean gbharti/finance-alpaca QA rows (SHA-256 deduplicated)")
+    p.add_argument("--max-alpaca-rows", type=int, default=25000)
     p.add_argument("--qa-focused", action="store_true", help="Use QA-heavy Sujet caps to avoid single-word label collapse")
     p.add_argument("--sentiment-repeat", type=int, default=1, help="Upsample factor for twitter-financial-news-sentiment")
     p.add_argument("--save-every-epoch", action="store_true", help="Save checkpoint after each epoch")
@@ -134,6 +136,22 @@ def main() -> None:
             seed=42,
         )
         sft_conversations.extend(sujet_convs[: args.max_sujet_rows])
+
+    if args.include_alpaca:
+        seen_first = {_norm_hash(c[0][0]) for c in sft_conversations if c} | set(held_out)
+        ds_alpaca = load_dataset("gbharti/finance-alpaca", split="train")
+        alpaca_rows: List[List[Tuple[str, str]]] = []
+        for row in ds_alpaca:
+            inst = (row.get("instruction") or "").strip()
+            inp = (row.get("input") or "").strip()
+            out = (row.get("output") or "").strip()
+            prompt = f"{inst}\n{inp}".strip() if inp else inst
+            h = _norm_hash(prompt)
+            if prompt and out and h not in seen_first:
+                seen_first.add(h)
+                alpaca_rows.append([(prompt, out)])
+        random.Random(42).shuffle(alpaca_rows)
+        sft_conversations.extend(alpaca_rows[: args.max_alpaca_rows])
 
     if args.night_school_jsonl:
         ns_path = Path(args.night_school_jsonl)

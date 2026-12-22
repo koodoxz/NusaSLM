@@ -4,6 +4,7 @@ from .sft import (
     QA_FOCUSED_SUJET_CAPS,
     build_chat_sft_example,
     build_sft_example,
+    parse_inline_conversation,
     sample_balanced_sujet_conversations,
 )
 from .trainer import (
@@ -20,6 +21,7 @@ __all__ = [
     "TrainConfig",
     "build_chat_sft_example",
     "build_sft_example",
+    "parse_inline_conversation",
     "sample_balanced_sujet_conversations",
     "get_lr",
     "train_step",
