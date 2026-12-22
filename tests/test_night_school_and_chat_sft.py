@@ -227,5 +227,61 @@ def test_sujet_sampling_shuffles_across_tasks_and_qa_focused_caps():
     )
     assert len(convs) == 80
     first_half_prompts = [c[0][0] for c in convs[:40]]
-    assert any(p.startswith("Sent ") for p in first_half_prompts)
+    assert any("Sent " in p for p in first_half_prompts)
     assert any(p.startswith("QA question ") for p in first_half_prompts)
+
+
+def test_normalize_sujet_tasks_and_parse_inline_conversations():
+    from nusaslm.train import parse_inline_conversation
+    from nusaslm.train.sft import sample_balanced_sujet_conversations
+
+    # 1. Inline User:/Assistant: transcript parses into native multi-turn tuples (cleaning extra ':')
+    inline_prompt = (
+        "User:: Apple Inc. revenue last year\n"
+        "Assistant:: Apple generated $365B.\n"
+        "User: What are its main sources?"
+    )
+    turns = parse_inline_conversation(inline_prompt, "iPhone, Services, Mac, and Wearables.")
+    assert turns == [
+        ("Apple Inc. revenue last year", "Apple generated $365B."),
+        ("What are its main sources?", "iPhone, Services, Mac, and Wearables."),
+    ]
+
+    # Fallback when no valid User: turn exists -> single turn
+    fallback = parse_inline_conversation("Plain follow-up question?", "Plain answer.")
+    assert fallback == [("Plain follow-up question?", "Plain answer.")]
+
+    # Malformed empty segment inside User:/Assistant: is skipped safely
+    partial = parse_inline_conversation("User:   \nAssistant: ignored\nUser: Real Q?", "Real A.")
+    assert partial == [("Real Q?", "Real A.")]
+
+    # 2. Sujet task normalization:
+    # - bare sentiment_analysis gets explicit Classify instruction (preventing bare-text -> 'neutral' collapse)
+    # - already-prefixed sentiment_analysis & topic_classification are not double-prefixed
+    # - bare topic_classification gets explicit Classify financial topic instruction
+    # - 'Question:\n' stripped from qa; 'Request:\n' stripped from qa_with_context
+    # - duplicate normalized prompts are deduplicated
+    rows = [
+        {"user_prompt": "Company plans steady growth.", "answer": "neutral", "task_type": "sentiment_analysis", "conversation_id": None},
+        {"user_prompt": "Classify sentiment: Stocks surge.", "answer": "positive", "task_type": "sentiment_analysis", "conversation_id": None},
+        {"user_prompt": "Thursday analyst calls: AAPL, AMZN", "answer": "Analyst Update", "task_type": "topic_classification", "conversation_id": None},
+        {"user_prompt": "Classify topic: Fed minutes", "answer": "Macro", "task_type": "topic_classification", "conversation_id": None},
+        {"user_prompt": "Question:\nWhat is inflation?", "answer": "Rising general price level.", "task_type": "qa", "conversation_id": None},
+        {"user_prompt": "What is inflation?", "answer": "Duplicate without prefix.", "task_type": "qa", "conversation_id": None},
+        {"user_prompt": "Request:\nExplain bond yields.\n\nContext:\n" + ("Bond market data. " * 8), "answer": "Yield moves inversely to price.", "task_type": "qa_with_context", "conversation_id": None},
+        {"user_prompt": inline_prompt, "answer": "iPhone, Services, Mac, and Wearables.", "task_type": "qa_conversation", "conversation_id": None},
+    ]
+
+    convs = sample_balanced_sujet_conversations(rows, held_out_hashes=set(), seed=42)
+    flat_first = {c[0][0]: c for c in convs}
+
+    assert "Classify financial sentiment (positive, negative, neutral): Company plans steady growth." in flat_first
+    assert "Classify sentiment: Stocks surge." in flat_first
+    assert "Classify financial topic: Thursday analyst calls: AAPL, AMZN" in flat_first
+    assert "Classify topic: Fed minutes" in flat_first
+    assert "What is inflation?" in flat_first
+    assert not any(p.startswith("Question:") for p in flat_first)
+    assert any(p.startswith("Explain bond yields.") for p in flat_first)
+    assert flat_first["Apple Inc. revenue last year"] == turns
+    # Duplicate 'What is inflation?' was deduplicated -> 7 unique conversations, not 8
+    assert len(convs) == 7
