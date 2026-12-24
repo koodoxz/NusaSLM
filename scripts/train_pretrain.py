@@ -31,8 +31,14 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--batch-size", type=int, default=8)
     p.add_argument("--grad-accum", type=int, default=4)
     p.add_argument("--lr", type=float, default=6e-4)
+    p.add_argument("--min-lr-ratio", type=float, default=0.1, help="Cosine decay floor as fraction of --lr")
     p.add_argument("--eval-every", type=int, default=50)
     p.add_argument("--resume", default=None)
+    p.add_argument(
+        "--init-weights",
+        default=None,
+        help="Load model weights only (fresh optimizer, step=0) for domain annealing",
+    )
     p.add_argument("--compile", action="store_true", help="Enable torch.compile on Linux/CUDA A100")
     p.add_argument("--seed", type=int, default=42)
     return p.parse_args()
@@ -88,11 +94,21 @@ def main() -> None:
     except TypeError:
         optimizer = torch.optim.AdamW(raw_model.parameters(), lr=args.lr, betas=(0.9, 0.95), weight_decay=0.1)
     scaler = torch.amp.GradScaler("cuda", enabled=(use_amp and amp_dtype == torch.float16))
-    tcfg = TrainConfig(max_steps=args.steps, warmup_steps=max(10, args.steps // 10), lr=args.lr, min_lr=args.lr * 0.1)
+    tcfg = TrainConfig(
+        max_steps=args.steps,
+        warmup_steps=max(10, args.steps // 10),
+        lr=args.lr,
+        min_lr=args.lr * args.min_lr_ratio,
+    )
 
     start_step = 0
     best_val = float("inf")
-    if args.resume and Path(args.resume).exists():
+    if args.init_weights and args.resume:
+        raise ValueError("Pass only one of --init-weights or --resume")
+    if args.init_weights and Path(args.init_weights).exists():
+        meta = load_checkpoint(args.init_weights, raw_model, optimizer=None, map_location=device)
+        print(f"INIT_WEIGHTS_LOADED: {args.init_weights} (src_step={meta['step']})", flush=True)
+    elif args.resume and Path(args.resume).exists():
         meta = load_checkpoint(args.resume, raw_model, optimizer, map_location=device)
         start_step = meta["step"]
         if meta["val_loss"] is not None:
