@@ -31,6 +31,12 @@ Evaluated on the held-out validation split of [`zeroshot/twitter-financial-news-
 | **`NusaSLM-Medium-500M-SFT` (`v1`, Sentiment Specialist)** | **`498.8M`** | **0 (From Scratch)** | **`992.08 MB`** | **`100.0%`** | **`86.52%`** | **`82.10%`** | **`54.28 ms`** | **`PASS`** |
 | **`NusaSLM-Medium-500M-SFT` (`anneal_v1`, Domain Annealed + Balanced QA)** | **`498.8M`** | **0 (From Scratch)** | **`992.08 MB`** | **`100.0%`** | **`87.06%`** | **`82.05%`** | **`56.40 ms`** | **`PASS`** |
 
+#### Quantized Release Builds (`anneal_v1`, [`v1.1.0` GitHub Release](https://github.com/koodoxz/NusaSLM/releases/tag/v1.1.0), `N = 2,388`)
+| Quantization | File Size | Ratio vs `F16` | Valid Format | Accuracy | Macro-F1 | Avg Latency | NusaTilik `v1.2.0` |
+|---|---:|---:|---:|---:|---:|---:|---|
+| **`Q8_0`** | `527.43 MB` | `1.88x` | `100.0%` | **`87.02%`** (`-0.04 pp`) | **`81.98%`** (`-0.07 pp`) | `51.21 ms` | `PASS` |
+| **`Q4_K_M`** | **`300.48 MB`** | **`3.30x`** | `100.0%` | **`86.77%`** (`-0.29 pp`) | **`81.47%`** (`-0.58 pp`) | **`47.02 ms`** | `PASS` |
+
 ### B. Head-to-Head via `llama.exe serve` (`N = 50` stratified unseen samples, same machine: RTX 3060 6GB + 16GB RAM)
 | Model | Base Weights | GGUF Size | Valid Format | Accuracy | Macro-F1 | Latency / Query |
 |---|---|---|---|---|---|---|
